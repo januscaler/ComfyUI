@@ -78,9 +78,14 @@ services:
       # A 720p-class H3 canvas (long edge 1217-1280) is generated at 1216 instead
       # (1280x720 -> 1216x704, ~15% faster). 0 = off.
       - COMFY_MINIMAX_H3_SNAP_LONG_EDGE=${MINIMAX_H3_SNAP_LONG_EDGE:-1216}
-      # Xiaomi MiMo, used by the H3 endpoints to rewrite a plain-language
-      # 'prompt' into a real H3 prompt. Unset only disables the rewrite:
-      # 'raw_prompt' still works and needs no key. See .env.example.
+      # The LLM the H3 endpoints use to rewrite a plain-language 'prompt' into
+      # a real H3 prompt: REWRITER_* (DeepSeek V4 or MiMo) wins when its key is
+      # set, else the MIMO_* set. Unset only disables the rewrite: 'raw_prompt'
+      # still works and needs no key. See .env.example.
+      - REWRITER_API_KEY=${REWRITER_API_KEY:-}
+      - REWRITER_PROVIDER=${REWRITER_PROVIDER:-}
+      - REWRITER_BASE_URL=${REWRITER_BASE_URL:-}
+      - REWRITER_MODEL=${REWRITER_MODEL:-}
       - MIMO_API_KEY=${MIMO_API_KEY:-}
       - MIMO_BASE_URL=${MIMO_BASE_URL:-https://api.xiaomimimo.com/v1}
       - MIMO_MODEL=${MIMO_MODEL:-auto}

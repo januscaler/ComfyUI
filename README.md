@@ -104,11 +104,11 @@ curl -o result.png -X POST http://127.0.0.1:8188/api/wrapper/flux2klein9b/genera
 
 **Precision:** `quantization=fp8` (default) uses the shipped fp8 checkpoint — on Apple Silicon it loads as bf16 automatically. `quantization=fp4` converts the checkpoint to NVFP4 on first use (~half the file size, best on CUDA: native on Blackwell, emulated on older GPUs and CPU); on MPS the wrapper automatically falls back to fp8 since NVFP4 needs fp8 block scales that MPS cannot handle. MiniMax H3 has its own set (`fp8` / `int8` / `bf16` / `nvfp4`, default `int8`) — see below. Every generate response reports the checkpoints that actually ran in the `X-Wrapper-Models` header and the resolved parameters in `X-Wrapper-Settings`, so you can confirm what produced a file without reading the server log.
 
-**MiniMax H3 prompt rewriting:** H3 does not want a one-line description — it wants an alignment instruction, `integrated_multimodal_description` split into timed shots, `overall_soundscape` and `non_diegetic_music` (or six labelled sections in reference mode). So the H3 endpoints take `prompt` as a plain description in your own words ("two wrestlers in a gym, one chokeslams the other onto a crash mat, heavy metal soundtrack") and have a Xiaomi MiMo model rewrite it into the real thing, following [MiniMax's own H3 prompt-writing guide](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/skills/h3-prompt-writing) (vendored in `api_wrapper/h3_prompt_skill/`) and this request's actual mode, duration, canvas and reference labels. Set `MIMO_API_KEY` to enable it.
+**MiniMax H3 prompt rewriting:** H3 does not want a one-line description — it wants an alignment instruction, `integrated_multimodal_description` split into timed shots, `overall_soundscape` and `non_diegetic_music` (or six labelled sections in reference mode). So the H3 endpoints take `prompt` as a plain description in your own words ("two wrestlers in a gym, one chokeslams the other onto a crash mat, heavy metal soundtrack") and have an LLM (DeepSeek V4 or Xiaomi MiMo) rewrite it into the real thing, following [MiniMax's own H3 prompt-writing guide](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/skills/h3-prompt-writing) (vendored in `api_wrapper/h3_prompt_skill/`) and this request's actual mode, duration, canvas and reference labels. Set `REWRITER_API_KEY` with `REWRITER_PROVIDER=deepseek` (or `mimo`) to enable it, or the original `MIMO_API_KEY`. When `REWRITER_API_KEY` is set its connection wins and `MIMO_API_KEY` / `MIMO_BASE_URL` are ignored; see `.env.example`.
 
 - `raw_prompt` — a ready-made H3 prompt, used verbatim. Skips the rewrite entirely and needs no API key, so existing callers keep working by renaming `prompt` to `raw_prompt`.
 - `llm_image` — an image given to the rewriter as visual context, so it describes what is actually in your footage. It never reaches H3 itself. When omitted, the task's own first image (the `image` first frame, or `ref_images` #1) is used, so image- and reference-driven jobs get visual grounding for free.
-- `llm_model` — `auto` (default) sends every rewrite to `mimo-v2.6-flash`, an omnimodal model that reads the context image when there is one. `mimo-v2.6-pro`, `mimo-v2.5` and `mimo-v2.5-pro` can be pinned instead. **`mimo-v2.5-pro` cannot read images** — the API rejects any request carrying one (`HTTP 404: No endpoints found that support image input`), so pinning it alongside an uploaded `llm_image` returns a 400, while the context image the wrapper adds on its own is simply skipped and reported. Leave it on `auto` unless you have a reason not to.
+- `llm_model` — `auto` (default) sends every rewrite to the configured provider's flash model, `deepseek-v4-flash` or `mimo-v2.6-flash`, both of which read the context image when there is one. Another id of the same provider can be pinned instead (`deepseek-v4-pro`; `mimo-v2.6-pro`, `mimo-v2.5`, `mimo-v2.5-pro`); the other provider's ids are refused with a 400. **`deepseek-v4-pro` does not read images**: it takes one without error, then describes something else (checked 2026-12-06), so it is treated as text-only like `mimo-v2.5-pro`. **`mimo-v2.5-pro` cannot read images** — the API rejects any request carrying one (`HTTP 404: No endpoints found that support image input`), so pinning it alongside an uploaded `llm_image` returns a 400, while the context image the wrapper adds on its own is simply skipped and reported. Leave it on `auto` unless you have a reason not to.
 - `POST /api/wrapper/minimaxh3/prompt` turns a free-form prompt into an H3 prompt and returns it as JSON — no GPU work, no render. The task is inferred from what you attach (reference assets → ref2va, a keyframe → image-to-video, nothing → text-to-video), so a prompt on its own is a complete request; `POST /api/wrapper/minimaxh3/{task}/prompt` pins one. Iterate there, then send the result back to `/generate` as `raw_prompt`. Accepts multipart, form-urlencoded or JSON.
 
 ```bash
@@ -280,7 +280,7 @@ Both images are **CUDA only**: `python:3.12-slim` plus the PyTorch **cu134** whe
 | `COMFY_SEQUENCE_PARALLEL_GPUS` | `auto` | Several GPUs: how many split each MiniMax H3 forward (see below). `auto` takes the largest group the box has (8, 7, 4 or 2), `1` turns it off, `N` asks for exactly N. |
 | `COMFY_SP_PROBE`, `COMFY_SP_PROBE_SECONDS` | `1`, `90` | Several GPUs: try the group's GPUs before it starts (see below). `0` skips the check. |
 | `COMFY_HF_DOWNLOAD_MODE` | `direct` with a data dir, else `cache` | `direct` downloads Hugging Face weights next to the models dir and moves them in (one copy). `cache` keeps the HF cache plus a copy, which is useful when the HF cache is shared between projects. |
-| `MIMO_API_KEY`, `HF_TOKEN` | unset | H3 prompt rewrite; gated FLUX.2 [klein] weights. |
+| `REWRITER_API_KEY` (+ `REWRITER_PROVIDER`) or `MIMO_API_KEY`, `HF_TOKEN` | unset | H3 prompt rewrite; gated FLUX.2 [klein] weights. |
 | `COMFY_ENV_WAIT_SECONDS` | `1800` | Runpod image: how long a pod waits for another pod that is building the env before it gives up. |
 | `COMFY_ENV_LOCK_STALE_SECONDS` | `120` | Runpod image: an env lock whose heartbeat has not moved for this long belongs to a dead pod and is taken over. |
 | `COMFY_ENVS_DIR` | `<data dir>/envs` | Runpod image: where the envs live. |
@@ -294,7 +294,7 @@ Both images are **CUDA only**: `python:3.12-slim` plus the PyTorch **cu134** whe
 
 **Local GPU box**: `cp .env.example .env`, then `docker compose pull && docker compose up -d` (or `docker compose up -d --build` to build this tree). `COMFYUI_HOST_PORT=8282` publishes it where the FloStudio rig is reached over WireGuard.
 
-**RunPod (FloStudio burst pods)**: voxmin-backend creates the pods itself through the RunPod API, with a network volume attached at `/workspace` (Python env, models, HF cache, Triton kernels). The backend gives every pod its own `WRAPPER_AUTH_TOKEN` and reaches it on port 8188 through the RunPod proxy; put `MIMO_API_KEY` / `HF_TOKEN` in the `runpod` ExternalApi row's `podEnv`. The fastest way to start a pod is **not to pull an image at all** (see [RunPod: no image pull](#runpod-no-image-pull)): pulls from Docker Hub ran at about 10 Mbps on EU-RO-1 hosts, over 9 minutes for the full `:latest` image (~5.2 GB) and 4-5 minutes even for the slim `:runpod` one, while those same hosts fetched Python wheels at ~700 Mbps.
+**RunPod (FloStudio burst pods)**: voxmin-backend creates the pods itself through the RunPod API, with a network volume attached at `/workspace` (Python env, models, HF cache, Triton kernels). The backend gives every pod its own `WRAPPER_AUTH_TOKEN` and reaches it on port 8188 through the RunPod proxy; the backend passes the rewriter key from its default LLM ExternalApi row (`REWRITER_*`, plus `MIMO_*` from the `mimo` row for older images); put `HF_TOKEN` in the `runpod` ExternalApi row's `podEnv`. The fastest way to start a pod is **not to pull an image at all** (see [RunPod: no image pull](#runpod-no-image-pull)): pulls from Docker Hub ran at about 10 Mbps on EU-RO-1 hosts, over 9 minutes for the full `:latest` image (~5.2 GB) and 4-5 minutes even for the slim `:runpod` one, while those same hosts fetched Python wheels at ~700 Mbps.
 
 **Opening a pod's ComfyUI in a browser**: every route needs the pod's `WRAPPER_AUTH_TOKEN`, which a browser cannot send as a header. Whoever holds the token signs a short-lived login link instead, `https://<podId>-8188.proxy.runpod.net/?comfy_login=<exp>.<HMAC-SHA256(token, "comfy-login:<exp>")>` (at most 10 minutes ahead). Opening it sets an HttpOnly session cookie (12 h, signed the same way) and redirects to the clean URL; the UI, its API calls and its WebSocket then use the cookie, and the token itself never reaches the browser. voxmin-backend's admin pods panel builds these links ("Open ComfyUI"). See `middleware/wrapper_auth.py`.
 
@@ -434,7 +434,7 @@ The job is RunPod's `input` and vast.ai's `payload`. Only `prompt` is required; 
 | Field | Default | Meaning |
 |---|---|---|
 | `prompt` | required | What to render. Sent to the wrapper as `raw_prompt`, which H3 gets verbatim. |
-| `rewrite` | `false` | `true` sends `prompt` as a plain description that a MiMo LLM rewrites into H3's structured prompt format (needs `MIMO_API_KEY` in the endpoint's env). |
+| `rewrite` | `false` | `true` sends `prompt` as a plain description that an LLM rewrites into H3's structured prompt format (needs `REWRITER_API_KEY` or `MIMO_API_KEY` in the endpoint's env). |
 | `workflow` | `minimaxh3` | Any wrapper workflow: `minimaxh3`, `flux2klein9b`, `flux2klein9b-txt2img`, `qwenimage21`, `qwenimage21-txt2img`, `ideogram4`. |
 | `task` | `text` | The H3 task: `text`, `image` or `reference`. Without `workflow` it defaults to `text`; with another workflow, only workflows that have tasks take one. |
 | `fields` | `{}` | The wrapper's form fields, as they are (below). |
@@ -453,7 +453,7 @@ H3 `fields`, all optional:
 | `scheduler` | `beta` | `beta`, `normal` or `simple`. |
 | `quantization` | `int8` | UNET precision: `int8` or `fp8` (~21 GB each), `bf16` (~40 GB), `nvfp4`. Anything but `int8` downloads its checkpoint on first use. |
 | `ref_image_size` | `match` | `reference` task: `match` sizes references to the video's pixel area; `max` keeps a 2048 px short edge (stronger identity, slower). |
-| `llm_model` | `auto` | With `rewrite`: which MiMo model writes the prompt. |
+| `llm_model` | `auto` | With `rewrite`: which model writes the prompt (an id of the configured provider). |
 | `free_vram` | `false` | `true` unloads the models after the job, so the next job reloads them. |
 
 `files` items are `{"field": "image", "url": "https://..."}`, which the worker downloads (the file name comes from the URL unless `filename` is given), or `{"field": "image", "base64": "...", "filename": "first.png"}`, where `filename` is required because its extension picks the file type. RunPod limits the size of a request body, so send anything bigger than a small image as a URL. To attach several files to one field, repeat the field; they are numbered in the order given.
@@ -466,7 +466,7 @@ H3 `fields`, all optional:
 
 Images are `.png .jpg .jpeg .webp .bmp .gif` (up to 64 MB), videos `.mp4 .webm .mov .mkv .avi .gif` (512 MB), audio `.wav .mp3 .flac .ogg .m4a .aac .wma` (256 MB). In a `reference` prompt the assets are `<Picture 1>`, `<Video 1>` and `<Audio 1>`, numbered in upload order. The first reference job downloads the 21 GB ref2va UNET.
 
-**Prompts.** H3 was trained on a structured prompt: an alignment instruction, `integrated_multimodal_description` split into timed shots, `overall_soundscape` and `non_diegetic_music` (see [MiniMax's prompt guide](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/skills/h3-prompt-writing)). A plain description sent verbatim still renders, just with less control. To get the structured version, either set `"rewrite": true`, or draft it once with the wrapper's `POST /api/wrapper/minimaxh3/prompt` on any box that has `MIMO_API_KEY` and send the result back as `prompt`.
+**Prompts.** H3 was trained on a structured prompt: an alignment instruction, `integrated_multimodal_description` split into timed shots, `overall_soundscape` and `non_diegetic_music` (see [MiniMax's prompt guide](https://github.com/MiniMax-AI/MiniMax-H3/tree/main/skills/h3-prompt-writing)). A plain description sent verbatim still renders, just with less control. To get the structured version, either set `"rewrite": true`, or draft it once with the wrapper's `POST /api/wrapper/minimaxh3/prompt` on any box that has a rewriter key and send the result back as `prompt`.
 
 #### Example jobs
 
@@ -493,7 +493,7 @@ These go in `{"input": ...}` on RunPod and as the `payload` on vast.ai.
  "files": [{"field": "ref_images", "url": "https://example.com/skater.png"},
            {"field": "ref_audios", "url": "https://example.com/voice.wav"}]}
 
-// Plain description, rewritten by the LLM (needs MIMO_API_KEY on the endpoint)
+// Plain description, rewritten by the LLM (needs REWRITER_API_KEY or MIMO_API_KEY on the endpoint)
 {"prompt": "two wrestlers in a gym, one chokeslams the other onto a crash mat, heavy metal soundtrack", "rewrite": true}
 
 // A still image from another workflow
@@ -705,7 +705,7 @@ A render longer than one request should stay open (or one that must survive a cl
  "minCudaVersion": "13.0", "workersMin": 0, "workersMax": 2, "idleTimeout": 60, "executionTimeoutMs": 3600000, "flashboot": true}
 ```
 
-(`POST https://rest.runpod.io/v1/endpoints`.) The network volume (80 GB holds every H3 task plus Qwen Image 2.1) is mounted at `/runpod-volume` and becomes the data dir, in the layout the pods use on `/workspace`. Without one, every new worker downloads the checkpoints onto its container disk (about 43 GB for H3, 17 GB for Qwen Image 2.1), so give it 80 GB instead of 20. The first job on an empty volume downloads that task's checkpoints onto it, and every later worker reuses them. The volume pins the endpoint to its data center, so list every GPU type that can run H3 there: a data center out of those GPUs shows `throttled` workers until one frees up. `workersMin: 1` keeps one worker warm (billed while idle); `idleTimeout` is how long a worker stays up after its last job. Put `MIMO_API_KEY` (for `rewrite`) and `HF_TOKEN` (for gated FLUX.2 weights) in the template's env.
+(`POST https://rest.runpod.io/v1/endpoints`.) The network volume (80 GB holds every H3 task plus Qwen Image 2.1) is mounted at `/runpod-volume` and becomes the data dir, in the layout the pods use on `/workspace`. Without one, every new worker downloads the checkpoints onto its container disk (about 43 GB for H3, 17 GB for Qwen Image 2.1), so give it 80 GB instead of 20. The first job on an empty volume downloads that task's checkpoints onto it, and every later worker reuses them. The volume pins the endpoint to its data center, so list every GPU type that can run H3 there: a data center out of those GPUs shows `throttled` workers until one frees up. `workersMin: 1` keeps one worker warm (billed while idle); `idleTimeout` is how long a worker stays up after its last job. Put `REWRITER_API_KEY` + `REWRITER_PROVIDER` or `MIMO_API_KEY` (for `rewrite`) and `HF_TOKEN` (for gated FLUX.2 weights) in the template's env.
 
 **vast.ai.** A private template on `shivanshtalwar0/comfyui:serverless-vast` in entrypoint mode (neither `--ssh` nor `--jupyter`) with `-p 3000:3000` for the PyWorker and a disk that holds the weights. A workergroup without a template starts its instances in SSH mode, which replaces the image's entrypoint, so the PyWorker never runs. The weights come either from R2, through the vast.ai pod env (`COMFY_MODELS_S3_*` + R2 credentials; keep the template private), or from Hugging Face (`COMFY_MODELS_PREFETCH=1 PREFETCH_MODELS=minimaxh3:int8`). Then an endpoint and a workergroup:
 
@@ -726,7 +726,7 @@ A cold worker still pays for its disk. Hosts price disk from about $0.07 to $1.0
 | `SERVERLESS_BOOT_TIMEOUT` | `1800` | Seconds a worker may take to boot (weights copy included) before it gives up. |
 | `SERVERLESS_BENCHMARK_JOB` | an H3 text job | vast.ai: the job the worker benchmarks with. |
 | `COMFY_MINIMAX_H3_MAX_FRAMES`, `COMFY_MINIMAX_H3_MAX_PIXEL_FRAMES` | `124`, `1152*640*124` | The H3 length and canvas×frames caps, for workers with more RAM than the 32 GB box they were measured on. |
-| `MIMO_API_KEY`, `HF_TOKEN` | unset | `rewrite`; gated FLUX.2 [klein] weights. |
+| `REWRITER_API_KEY` (+ `REWRITER_PROVIDER`) or `MIMO_API_KEY`, `HF_TOKEN` | unset | `rewrite`; gated FLUX.2 [klein] weights. |
 | `COMFYUI_ARGS`, `VRAM_HEADROOM_GB`, ... | | As in the [Docker image](#docker-image-local-gpu-box-runpod-and-vastai) table. |
 
 ## Features

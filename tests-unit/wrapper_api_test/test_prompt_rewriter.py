@@ -1,9 +1,10 @@
-"""Unit tests for the MiMo-backed H3 prompt rewriter.
+"""Unit tests for the H3 prompt rewriter (Xiaomi MiMo or DeepSeek V4).
 
 The model endpoint is OpenAI chat-completions compatible, so these run a real
-aiohttp server on localhost, point MIMO_BASE_URL at it, and assert on the
-request the rewriter actually sends -- that is the part that has to be right
-and cannot be checked against the live API without a key.
+aiohttp server on localhost, point the base URL (MIMO_BASE_URL or
+REWRITER_BASE_URL) at it, and assert on the request the rewriter actually
+sends -- that is the part that has to be right and cannot be checked against
+the live API without a key.
 """
 
 import asyncio
@@ -17,6 +18,40 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 from aiohttp import web
 
 from api_wrapper import prompt_rewriter as pr
+
+_REWRITER_ENV = ("REWRITER_", "MIMO_")
+_saved_env = {}
+
+
+def setUpModule():
+    """The rewriter reads its whole config from the environment, so a key or
+    model in the developer's shell would change what these tests see."""
+    for name in list(os.environ):
+        if name.startswith(_REWRITER_ENV):
+            _saved_env[name] = os.environ.pop(name)
+
+
+def tearDownModule():
+    os.environ.update(_saved_env)
+
+
+class _Env:
+    """Sets rewriter env vars for one block, removing every other one."""
+
+    def __init__(self, **values):
+        self.values = values
+
+    def __enter__(self):
+        self.previous = dict(os.environ)
+        for name in list(os.environ):
+            if name.startswith(_REWRITER_ENV):
+                del os.environ[name]
+        os.environ.update(self.values)
+
+    def __exit__(self, *exc):
+        os.environ.clear()
+        os.environ.update(self.previous)
+
 
 PNG = base64.b64decode(
     b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
@@ -42,7 +77,9 @@ class _MockAPI:
 class RewriterTestCase(unittest.TestCase):
     """Boots the mock API and points the rewriter at it for each test."""
 
-    def run_rewrite(self, api, **kwargs):
+    def run_rewrite(self, api, env=None, **kwargs):
+        """``env`` maps env var names to values; "{url}" becomes the mock's
+        address. Without it the MiMo set points at the mock."""
         async def go():
             app = web.Application()
             app.router.add_post("/chat/completions", api.handler)
@@ -51,18 +88,16 @@ class RewriterTestCase(unittest.TestCase):
             site = web.TCPSite(runner, "127.0.0.1", 0)
             await site.start()
             port = runner.addresses[0][1]
-            previous = dict(os.environ)
-            os.environ["MIMO_BASE_URL"] = f"http://127.0.0.1:{port}"
-            os.environ["MIMO_API_KEY"] = "test-key"
+            url = f"http://127.0.0.1:{port}"
+            values = env or {"MIMO_BASE_URL": "{url}", "MIMO_API_KEY": "test-key"}
             try:
-                params = dict(intent="two wrestlers, one chokeslams the other",
-                              mode=pr.MODE_I2VA, duration=5.17, frames=124,
-                              width=864, height=480)
-                params.update(kwargs)
-                return await pr.rewrite(**params)
+                with _Env(**{k: v.replace("{url}", url) for k, v in values.items()}):
+                    params = dict(intent="two wrestlers, one chokeslams the other",
+                                  mode=pr.MODE_I2VA, duration=5.17, frames=124,
+                                  width=864, height=480)
+                    params.update(kwargs)
+                    return await pr.rewrite(**params)
             finally:
-                os.environ.clear()
-                os.environ.update(previous)
                 await runner.cleanup()
 
         return asyncio.run(go())
@@ -177,11 +212,13 @@ class TestTextOnlyModelGuard(unittest.TestCase):
             self.assertTrue(pr.supports_images(model), model)
 
     def test_every_listed_model_resolves_and_anything_else_is_refused(self):
-        for model in pr.MODEL_OPTIONS[1:]:
+        for model in pr.MIMO_MODELS:
             self.assertEqual(pr.resolve_model(model), model)
         with self.assertRaises(pr.RewriteError) as ctx:
             pr.resolve_model("mimo-v2.4")
         self.assertIn(pr.MODEL_FLASH, ctx.exception.details)
+        self.assertEqual(set(pr.MODEL_OPTIONS),
+                         {pr.MODEL_AUTO, *pr.MIMO_MODELS, *pr.DEEPSEEK_MODELS})
 
 
 class TestOutputHandling(RewriterTestCase):
@@ -206,18 +243,17 @@ class TestOutputHandling(RewriterTestCase):
 
 class TestConfiguration(unittest.TestCase):
     def test_missing_api_key_explains_both_ways_out(self):
-        previous = os.environ.pop("MIMO_API_KEY", None)
-        try:
+        with _Env():
             self.assertFalse(pr.is_configured())
             with self.assertRaises(pr.RewriteError) as ctx:
                 asyncio.run(pr.rewrite(intent="a cat", mode=pr.MODE_T2VA, duration=5.17,
                                        frames=124, width=864, height=480))
-            self.assertEqual(ctx.exception.status, 400)
-            self.assertIn("MIMO_API_KEY", ctx.exception.details)
-            self.assertIn("raw_prompt", ctx.exception.details)
-        finally:
-            if previous is not None:
-                os.environ["MIMO_API_KEY"] = previous
+        self.assertEqual(ctx.exception.status, 400)
+        # voxmin-backend matches this title to send the prompt verbatim instead
+        self.assertEqual(ctx.exception.message, "Prompt rewriting is not configured")
+        self.assertIn("REWRITER_API_KEY", ctx.exception.details)
+        self.assertIn("MIMO_API_KEY", ctx.exception.details)
+        self.assertIn("raw_prompt", ctx.exception.details)
 
     def test_mode_detection_follows_the_uploaded_keyframes(self):
         self.assertEqual(pr.detect_mode("text", False, False), pr.MODE_T2VA)
@@ -236,6 +272,122 @@ class TestConfiguration(unittest.TestCase):
         self.assertIn("integrated_multimodal_description", pr.load_guide(pr.BASE_GUIDE))
         self.assertIn("subject_definitions", pr.load_guide(pr.REF_GUIDE))
         self.assertIn("T2VA", pr.load_skill())
+
+
+DEEPSEEK_ENV = {"REWRITER_API_KEY": "ds-key", "REWRITER_PROVIDER": "deepseek",
+                "REWRITER_BASE_URL": "{url}"}
+
+
+class TestDeepSeek(RewriterTestCase):
+    """REWRITER_* pointed at DeepSeek V4: what voxmin-backend now gives pods
+    when DeepSeek is its default LLM provider."""
+
+    def test_auto_picks_deepseek_v4_flash_with_the_deepseek_request_shape(self):
+        api = _MockAPI()
+        prompt, model = self.run_rewrite(api, env=DEEPSEEK_ENV)
+        self.assertEqual((prompt, model), ("rewritten prompt", pr.MODEL_DEEPSEEK_FLASH))
+        self.assertEqual(api.request["model"], pr.MODEL_DEEPSEEK_FLASH)
+        self.assertEqual(api.headers["Authorization"], "Bearer ds-key")
+        # the MiMo-only header is not sent to DeepSeek
+        self.assertNotIn("api-key", {k.lower() for k in api.headers})
+        # DeepSeek ignores max_completion_tokens and honours max_tokens
+        self.assertEqual(api.request["max_tokens"], 4096)
+        self.assertNotIn("max_completion_tokens", api.request)
+        self.assertEqual(api.request["thinking"], {"type": "disabled"})
+        self.assertEqual(api.request["temperature"], 0.7)
+        system, user = api.request["messages"]
+        self.assertIn("integrated_multimodal_description", system["content"])
+        self.assertIn("Input mode: I2VA", user["content"])
+
+    def test_flash_keeps_the_context_image(self):
+        api = _MockAPI()
+        _, model = self.run_rewrite(api, env=DEEPSEEK_ENV,
+                                    image=pr.data_url_from_bytes(PNG, "frame.png"))
+        self.assertEqual(model, pr.MODEL_DEEPSEEK_FLASH)
+        content = api.request["messages"][1]["content"]
+        self.assertEqual([part["type"] for part in content], ["text", "image_url"])
+
+    def test_the_rewriter_set_wins_over_the_mimo_set_whole(self):
+        """A pod keeps MIMO_* for older images; with REWRITER_API_KEY set the
+        MiMo key, URL and model must not leak into the DeepSeek request."""
+        api = _MockAPI()
+        env = dict(DEEPSEEK_ENV, MIMO_API_KEY="mimo-key", MIMO_MODEL=pr.MODEL_PRO,
+                   MIMO_BASE_URL="http://127.0.0.1:9", REWRITER_MAX_TOKENS="2000",
+                   MIMO_MAX_TOKENS="999")
+        _, model = self.run_rewrite(api, env=env)
+        self.assertEqual(model, pr.MODEL_DEEPSEEK_FLASH)
+        self.assertEqual(api.headers["Authorization"], "Bearer ds-key")
+        self.assertEqual(api.request["max_tokens"], 2000)
+
+    def test_tuning_falls_back_to_the_mimo_names(self):
+        api = _MockAPI()
+        self.run_rewrite(api, env=dict(DEEPSEEK_ENV, MIMO_MAX_TOKENS="1234",
+                                       MIMO_TEMPERATURE="0.2"))
+        self.assertEqual(api.request["max_tokens"], 1234)
+        self.assertEqual(api.request["temperature"], 0.2)
+
+    def test_rewriter_model_pins_a_deepseek_id(self):
+        api = _MockAPI()
+        _, model = self.run_rewrite(api, env=dict(DEEPSEEK_ENV, REWRITER_MODEL=pr.MODEL_DEEPSEEK_PRO))
+        self.assertEqual(model, pr.MODEL_DEEPSEEK_PRO)
+
+    def test_upstream_failure_is_a_502(self):
+        api = _MockAPI(status=402, body='{"error": "Insufficient Balance"}')
+        with self.assertRaises(pr.RewriteError) as ctx:
+            self.run_rewrite(api, env=DEEPSEEK_ENV)
+        self.assertEqual(ctx.exception.status, 502)
+
+
+class TestProviderConfiguration(unittest.TestCase):
+    def test_provider_and_base_url(self):
+        with _Env(MIMO_API_KEY="m"):
+            self.assertEqual((pr.provider(), pr.base_url()), (pr.PROVIDER_MIMO, pr.DEFAULT_BASE_URL))
+        with _Env(REWRITER_API_KEY="k", REWRITER_PROVIDER="DeepSeek"):
+            self.assertEqual((pr.provider(), pr.base_url()), (pr.PROVIDER_DEEPSEEK, pr.DEEPSEEK_BASE_URL))
+        # guessed from the host when the provider is not named
+        with _Env(REWRITER_API_KEY="k", REWRITER_BASE_URL="https://api.deepseek.com/v1/"):
+            self.assertEqual((pr.provider(), pr.base_url()), (pr.PROVIDER_DEEPSEEK, pr.DEEPSEEK_BASE_URL))
+        with _Env(REWRITER_API_KEY="k", REWRITER_BASE_URL="https://api.xiaomimimo.com/v1"):
+            self.assertEqual(pr.provider(), pr.PROVIDER_MIMO)
+        # REWRITER_PROVIDER without its key: the MIMO_* set is still in charge
+        with _Env(REWRITER_PROVIDER="deepseek", MIMO_API_KEY="m"):
+            self.assertEqual(pr.provider(), pr.PROVIDER_MIMO)
+            self.assertEqual(pr.resolve_model(None), pr.MODEL_FLASH)
+
+    def test_an_unknown_provider_reads_as_unconfigured(self):
+        """voxmin-backend and Flow send the prompt verbatim on this error,
+        so a typo in REWRITER_PROVIDER does not fail the render."""
+        with _Env(REWRITER_API_KEY="k", REWRITER_PROVIDER="openai"):
+            with self.assertRaises(pr.RewriteError) as ctx:
+                pr.resolve_model(None)
+        self.assertEqual(ctx.exception.message, "Prompt rewriting is not configured")
+        self.assertIn("openai", ctx.exception.details)
+
+    def test_the_other_providers_ids_are_refused_by_name(self):
+        with _Env(REWRITER_API_KEY="k", REWRITER_PROVIDER="deepseek"):
+            for model in pr.DEEPSEEK_MODELS:
+                self.assertEqual(pr.resolve_model(model), model)
+            with self.assertRaises(pr.RewriteError) as ctx:
+                pr.resolve_model(pr.MODEL_FLASH)
+            self.assertIn("Xiaomi MiMo", ctx.exception.details)
+            self.assertIn(pr.MODEL_DEEPSEEK_FLASH, ctx.exception.details)
+        with _Env(MIMO_API_KEY="m"):
+            with self.assertRaises(pr.RewriteError) as ctx:
+                pr.resolve_model(pr.MODEL_DEEPSEEK_FLASH)
+            self.assertIn("DeepSeek", ctx.exception.details)
+
+    def test_deepseek_v4_pro_is_text_only(self):
+        image = pr.data_url_from_bytes(PNG, "ctx.png")
+        with _Env(REWRITER_API_KEY="k", REWRITER_PROVIDER="deepseek"):
+            self.assertTrue(pr.supports_images(pr.MODEL_DEEPSEEK_FLASH))
+            self.assertFalse(pr.supports_images(pr.MODEL_DEEPSEEK_PRO))
+            with self.assertRaises(pr.RewriteError) as ctx:
+                pr.resolve_model_and_image(pr.MODEL_DEEPSEEK_PRO, image, image_is_explicit=True)
+            # the way out names the DeepSeek model that reads images, not MiMo's
+            self.assertIn(pr.MODEL_DEEPSEEK_FLASH, ctx.exception.details)
+            model, kept, note = pr.resolve_model_and_image(pr.MODEL_DEEPSEEK_PRO, image, False)
+            self.assertEqual((model, kept), (pr.MODEL_DEEPSEEK_PRO, None))
+            self.assertIn(pr.MODEL_DEEPSEEK_FLASH, note)
 
 
 if __name__ == "__main__":
