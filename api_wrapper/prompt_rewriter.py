@@ -1,4 +1,4 @@
-"""MiMo-backed prompt rewriting for the MiniMax H3 endpoints.
+"""LLM-backed prompt rewriting for the MiniMax H3 endpoints.
 
 MiniMax H3 does not want a one-line description; it wants a structured prompt
 with an alignment instruction, ``integrated_multimodal_description`` broken
@@ -7,14 +7,24 @@ reference mode, six sections keyed by ``<Picture i>`` / ``<Video k>`` /
 ``<Audio j>`` labels). Writing one by hand is most of the work of using the
 model at all.
 
-This module puts an LLM in front of that: it hands Xiaomi's MiMo v2.5 MiniMax's
-own H3 prompt-writing guide (vendored under ``h3_prompt_skill/``) plus the
-concrete parameters of the job about to run -- mode, duration, canvas, which
-reference labels exist -- and asks for the finished H3 prompt. Callers who
-already have one send ``raw_prompt`` instead and skip all of this.
+This module puts an LLM in front of that: it hands the model MiniMax's own H3
+prompt-writing guide (vendored under ``h3_prompt_skill/``) plus the concrete
+parameters of the job about to run -- mode, duration, canvas, which reference
+labels exist -- and asks for the finished H3 prompt. Callers who already have
+one send ``raw_prompt`` instead and skip all of this.
 
-The endpoint is OpenAI chat-completions compatible, so ``MIMO_BASE_URL`` can
-point at a third-party host of the same model instead of Xiaomi's.
+Two providers write it: Xiaomi MiMo and DeepSeek V4. Both speak OpenAI chat
+completions. The connection comes from one of two env sets:
+
+- ``REWRITER_API_KEY`` / ``REWRITER_BASE_URL`` / ``REWRITER_PROVIDER``
+  (``mimo`` or ``deepseek``). When ``REWRITER_API_KEY`` is set this set is used
+  whole: the MiMo key is never sent to a DeepSeek URL or the other way round.
+- else the original ``MIMO_API_KEY`` / ``MIMO_BASE_URL``, always MiMo.
+
+The provider decides what ``auto`` means, which ids are valid and how the
+request is shaped. The tuning knobs (``*_MODEL``, ``*_THINKING``,
+``*_TEMPERATURE``, ``*_MAX_TOKENS``, ``*_TIMEOUT``) read ``REWRITER_*`` first
+and ``MIMO_*`` second.
 """
 
 import asyncio
@@ -24,8 +34,12 @@ import logging
 import mimetypes
 import os
 import re
+from urllib.parse import urlparse
 
 import aiohttp
+
+PROVIDER_MIMO = "mimo"
+PROVIDER_DEEPSEEK = "deepseek"
 
 # Xiaomi's own OpenAI-compatible endpoint. Every model id comes from the same
 # API. mimo-v2.6-flash (released 2026-09-22) is omnimodal
@@ -37,13 +51,38 @@ MODEL_FLASH = "mimo-v2.6-flash"
 MODEL_PRO = "mimo-v2.6-pro"
 MODEL_V25 = "mimo-v2.5"
 MODEL_V25_PRO = "mimo-v2.5-pro"
+
+# DeepSeek V4 (checked against the live API 2026-12-06). /models lists
+# deepseek-flash and deepseek-v4-pro, and deepseek-v4-flash is accepted as the
+# flash id (the response names it deepseek-flash). deepseek-v4-flash reads
+# images: it named a plain green and a plain blue square correctly.
+# deepseek-v4-pro takes an image part without error but does not read it (it
+# answered "sky blue" for green and "white" for blue), so it counts as text-only.
+DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+MODEL_DEEPSEEK_FLASH = "deepseek-v4-flash"
+MODEL_DEEPSEEK_PRO = "deepseek-v4-pro"
+
 MODEL_AUTO = "auto"
-MODEL_OPTIONS = (MODEL_AUTO, MODEL_FLASH, MODEL_PRO, MODEL_V25, MODEL_V25_PRO)
+MIMO_MODELS = (MODEL_FLASH, MODEL_PRO, MODEL_V25, MODEL_V25_PRO)
+DEEPSEEK_MODELS = (MODEL_DEEPSEEK_FLASH, MODEL_DEEPSEEK_PRO)
+MODEL_OPTIONS = (MODEL_AUTO,) + MIMO_MODELS + DEEPSEEK_MODELS
+
+# What each provider is called, where it lives, what ``auto`` picks, which ids
+# it serves and how it caps output. MiMo honours max_completion_tokens.
+# DeepSeek accepts max_completion_tokens but ignores it (a cap of 5 returned
+# 362 tokens) and honours max_tokens.
+PROVIDERS = {
+    PROVIDER_MIMO: {"label": "Xiaomi MiMo", "base_url": DEFAULT_BASE_URL, "auto": MODEL_FLASH,
+                    "models": MIMO_MODELS, "max_tokens_field": "max_completion_tokens"},
+    PROVIDER_DEEPSEEK: {"label": "DeepSeek", "base_url": DEEPSEEK_BASE_URL, "auto": MODEL_DEEPSEEK_FLASH,
+                        "models": DEEPSEEK_MODELS, "max_tokens_field": "max_tokens"},
+}
+
 # Confirmed against the live API: sending an image to mimo-v2.5-pro fails with
 # HTTP 404 {"message": "No endpoints found that support image input"} -- it is
 # not ignored, the whole request is rejected. mimo-v2.5 and both V2.6 models
-# read images (checked 2026-09-25).
-TEXT_ONLY_MODELS = frozenset({MODEL_V25_PRO})
+# read images (checked 2026-09-25). deepseek-v4-pro ignores the image (above).
+TEXT_ONLY_MODELS = frozenset({MODEL_V25_PRO, MODEL_DEEPSEEK_PRO})
 
 SKILL_DIR = os.environ.get("H3_PROMPT_SKILL_DIR") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "h3_prompt_skill")
@@ -112,8 +151,30 @@ class RewriteError(Exception):
         self.status = status
 
 
+def _env(name):
+    return (os.environ.get(name) or "").strip()
+
+
+def _uses_rewriter_env():
+    """True when the generic REWRITER_* set is in charge (its key is set)."""
+    return bool(_env("REWRITER_API_KEY"))
+
+
+def _active(name):
+    """REWRITER_<name> when that set is in charge, else MIMO_<name>. For the
+    settings that only make sense for one provider: a MIMO_MODEL id must not
+    reach DeepSeek."""
+    return _env(("REWRITER_" if _uses_rewriter_env() else "MIMO_") + name)
+
+
+def _tuning(name, default):
+    """REWRITER_<name>, else MIMO_<name>, else ``default``. For settings that
+    mean the same to every provider."""
+    return _env("REWRITER_" + name) or _env("MIMO_" + name) or default
+
+
 def api_key():
-    return (os.environ.get("MIMO_API_KEY") or "").strip()
+    return _env("REWRITER_API_KEY") or _env("MIMO_API_KEY")
 
 
 def is_configured():
@@ -121,29 +182,69 @@ def is_configured():
     return bool(api_key())
 
 
+def provider():
+    """Which provider the key belongs to. The MIMO_* set is always MiMo. With
+    REWRITER_* it is REWRITER_PROVIDER, else guessed from REWRITER_BASE_URL's
+    host, else MiMo."""
+    if not _uses_rewriter_env():
+        return PROVIDER_MIMO
+    explicit = _env("REWRITER_PROVIDER").lower()
+    if explicit:
+        return explicit
+    host = (urlparse(_env("REWRITER_BASE_URL")).hostname or "").lower()
+    return PROVIDER_DEEPSEEK if "deepseek" in host else PROVIDER_MIMO
+
+
+def provider_config():
+    """The PROVIDERS entry in use. An unknown REWRITER_PROVIDER is reported as
+    unconfigured, the same as a missing key, so callers that fall back to
+    ``raw_prompt`` on that error keep rendering."""
+    name = provider()
+    if name not in PROVIDERS:
+        raise RewriteError(
+            "Prompt rewriting is not configured",
+            f"REWRITER_PROVIDER={name!r} is not one of: {', '.join(PROVIDERS)}. Fix it, or send a "
+            "ready-made H3 prompt as 'raw_prompt' instead to skip the rewrite.")
+    return PROVIDERS[name]
+
+
 def base_url():
-    return (os.environ.get("MIMO_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
+    return (_active("BASE_URL") or provider_config()["base_url"]).rstrip("/")
 
 
 def default_model():
-    return (os.environ.get("MIMO_MODEL") or MODEL_AUTO).strip() or MODEL_AUTO
+    return _active("MODEL") or MODEL_AUTO
+
+
+def auto_model():
+    """The model ``auto`` picks on this server: the provider's flash model,
+    which reads the context image when there is one."""
+    return provider_config()["auto"]
 
 
 def resolve_model(requested):
     """Pick the concrete model id for a rewrite.
 
-    ``auto`` (the default) sends every rewrite to mimo-v2.6-flash, which reads
-    the context image when there is one. Picking a model explicitly always wins
-    -- including the text-only mimo-v2.5-pro with an image attached, which the
-    caller may do knowingly.
+    ``auto`` (the default) sends every rewrite to the provider's flash model
+    (mimo-v2.6-flash or deepseek-v4-flash), which reads the context image when
+    there is one. Picking a model explicitly always wins -- including a
+    text-only model with an image attached, which the caller may do knowingly
+    -- as long as the configured provider serves it.
     """
+    config = provider_config()
     choice = (requested or "").strip() or default_model()
     if choice == MODEL_AUTO:
-        return MODEL_FLASH
-    if choice not in MODEL_OPTIONS:
-        raise RewriteError("Invalid llm_model",
-                           f"llm_model must be one of: {', '.join(MODEL_OPTIONS)}.")
-    return choice
+        return config["auto"]
+    if choice in config["models"]:
+        return choice
+    allowed = ", ".join((MODEL_AUTO,) + config["models"])
+    owner = next((p for p in PROVIDERS.values() if choice in p["models"]), None)
+    if owner:
+        raise RewriteError(
+            "Invalid llm_model",
+            f"{choice} is a {owner['label']} model, but this server's prompt rewriter is "
+            f"configured for {config['label']}. llm_model must be one of: {allowed}.")
+    raise RewriteError("Invalid llm_model", f"llm_model must be one of: {allowed}.")
 
 
 def supports_images(model):
@@ -162,15 +263,16 @@ def resolve_model_and_image(requested, image, image_is_explicit):
     model = resolve_model(requested)
     if not image or supports_images(model):
         return model, image, None
+    reader = auto_model()
     if image_is_explicit:
         raise RewriteError(
             "The selected model cannot read images",
-            f"llm_model={model} is text-only, and the API rejects any request carrying an image. "
-            f"Send llm_image with llm_model={MODEL_FLASH} (omnimodal) or drop llm_model "
+            f"llm_model={model} is text-only: the API rejects or ignores any image sent with it. "
+            f"Send llm_image with llm_model={reader} (reads images) or drop llm_model "
             "to let 'auto' pick it for you, or remove llm_image to write the prompt from text "
             f"alone with {model}.")
     return model, None, (f"{model} is text-only, so the prompt was written from text alone; "
-                         f"use llm_model={MODEL_FLASH} or 'auto' to give it visual context")
+                         f"use llm_model={reader} or 'auto' to give it visual context")
 
 
 def load_guide(name):
@@ -326,10 +428,12 @@ async def rewrite(*, intent, mode, duration, frames, width, height,
     if not is_configured():
         raise RewriteError(
             "Prompt rewriting is not configured",
-            "MIMO_API_KEY is not set on the server, so 'prompt' cannot be rewritten into an "
-            "H3 prompt. Set MIMO_API_KEY (Xiaomi MiMo, https://mimo.mi.com), or send a "
-            "ready-made H3 prompt as 'raw_prompt' instead to skip the rewrite.")
+            "No rewriter API key is set on the server, so 'prompt' cannot be rewritten into an "
+            "H3 prompt. Set REWRITER_API_KEY with REWRITER_PROVIDER=deepseek (DeepSeek V4) or "
+            "mimo, or MIMO_API_KEY (Xiaomi MiMo, https://mimo.mi.com), or send a ready-made H3 "
+            "prompt as 'raw_prompt' instead to skip the rewrite.")
 
+    config = provider_config()
     data_url = image
     model_used = resolve_model(model)
     messages = build_messages(
@@ -337,38 +441,40 @@ async def rewrite(*, intent, mode, duration, frames, width, height,
         width=width, height=height, reference_counts=reference_counts or {},
         image_data_url=data_url)
 
-    # max_completion_tokens, the thinking object and both auth headers below are
-    # all confirmed accepted by the live API on both V2.5 models and on
-    # mimo-v2.6-flash. That the endpoint
-    # *honours* thinking:disabled is inferred from latency and output shape
-    # rather than observed -- the response does not report it back.
+    # The thinking object is accepted by MiMo (both V2.5 models, mimo-v2.6-flash)
+    # and DeepSeek V4 (flash and pro, 2026-12-06). That MiMo *honours*
+    # thinking:disabled is inferred from latency and output shape rather than
+    # observed -- the response does not report it back. The output cap goes in
+    # the field the provider honours (see PROVIDERS).
     payload = {
         "model": model_used,
         "messages": messages,
-        "max_completion_tokens": int(os.environ.get("MIMO_MAX_TOKENS", "4096")),
-        "thinking": {"type": os.environ.get("MIMO_THINKING", "disabled")},
+        config["max_tokens_field"]: int(_tuning("MAX_TOKENS", "4096")),
+        "thinking": {"type": _tuning("THINKING", "disabled")},
     }
     # In thinking mode MiMo pins temperature/top_p to its own defaults, so only
     # send a temperature when we are not asking it to think.
     if payload["thinking"]["type"] == "disabled":
-        payload["temperature"] = float(os.environ.get("MIMO_TEMPERATURE", "0.7"))
+        payload["temperature"] = float(_tuning("TEMPERATURE", "0.7"))
 
     url = f"{base_url()}/chat/completions"
-    # Xiaomi documents `api-key` as its own header and also accepts Bearer;
-    # every OpenAI-compatible gateway wants Bearer. Send both so MIMO_BASE_URL
-    # can point at either without a code change.
     key = api_key()
-    headers = {"Authorization": f"Bearer {key}", "api-key": key,
-               "Content-Type": "application/json"}
-    timeout = float(os.environ.get("MIMO_TIMEOUT", "120"))
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    if config is PROVIDERS[PROVIDER_MIMO]:
+        # Xiaomi documents `api-key` as its own header and also accepts Bearer;
+        # every OpenAI-compatible gateway wants Bearer. Send both so the MiMo
+        # base URL can point at either without a code change.
+        headers["api-key"] = key
+    timeout = float(_tuning("TIMEOUT", "120"))
 
     try:
         async with aiohttp.ClientSession() as session:
             data = await _post(session, url, headers, payload, timeout)
     except asyncio.TimeoutError as e:
         raise RewriteError("The prompt-rewriting model timed out",
-                           f"No response from {url} within {timeout:.0f}s. Raise MIMO_TIMEOUT, or "
-                           "send 'raw_prompt' to skip the rewrite.", status=502) from e
+                           f"No response from {url} within {timeout:.0f}s. Raise REWRITER_TIMEOUT "
+                           "(or MIMO_TIMEOUT), or send 'raw_prompt' to skip the rewrite.",
+                           status=502) from e
     except aiohttp.ClientError as e:
         raise RewriteError("Could not reach the prompt-rewriting model",
                            f"{url}: {e}", status=502) from e

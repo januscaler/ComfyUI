@@ -412,9 +412,9 @@ def _expanded_operation(template_operation, workflow, task, operation_suffix):
                         "\"two wrestlers in a gym, one chokeslams the other onto a crash mat, "
                         "heavy metal soundtrack\". It is rewritten into a full MiniMax H3 prompt "
                         "(alignment instruction, timed shots, overall_soundscape, "
-                        "non_diegetic_music) by a Xiaomi MiMo model following MiniMax's own "
+                        "non_diegetic_music) by an LLM (DeepSeek V4 or Xiaomi MiMo) following MiniMax's own "
                         "H3 prompt-writing guide, using this request's real mode, duration, "
-                        "canvas and reference labels. Requires MIMO_API_KEY on the server. "
+                        "canvas and reference labels. Requires REWRITER_API_KEY or MIMO_API_KEY on the server. "
                         "Send 'raw_prompt' instead if you already have an H3 prompt and want to "
                         "skip the rewrite; exactly one of the two is required. Preview the "
                         "rewrite without generating a video via the /prompt endpoint.")
@@ -482,11 +482,11 @@ def _prompt_preview_operation(workflow_name, task_name, task):
                        "send the result back to /generate as 'raw_prompt' to render it verbatim. "
                        f"{task_note} Whichever image you attach also gives the model visual "
                        "context. Accepts multipart, form-urlencoded or JSON. Requires "
-                       "MIMO_API_KEY.\n\n"
+                       "REWRITER_API_KEY or MIMO_API_KEY.\n\n"
                        "Expect 10-20 s: this is one call to a large model, not a lookup. Give your "
                        "client at least 60 s -- a short timeout aborts mid-flight and is easy to "
                        "misread as the endpoint not existing. The server's own cap on the model "
-                       "call is MIMO_TIMEOUT (120 s by default).",
+                       "call is REWRITER_TIMEOUT / MIMO_TIMEOUT (120 s by default).",
         "operationId": "previewPrompt" + "".join(
             part.capitalize()
             for part in f"{workflow_name}_{task_name or ''}".replace("-", "_").split("_")),
@@ -500,7 +500,7 @@ def _prompt_preview_operation(workflow_name, task_name, task):
                 "description": "The rewritten prompt and the parameters it was written against.",
                 "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PromptPreview"}}},
             },
-            "400": {"description": "Missing prompt, invalid parameter, over-budget canvas/length, or the rewriter is not configured (MIMO_API_KEY unset).", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+            "400": {"description": "Missing prompt, invalid parameter, over-budget canvas/length, or the rewriter is not configured (no REWRITER_API_KEY or MIMO_API_KEY).", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
             "404": {"description": "This workflow task does not support prompt rewriting.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
             "502": {"description": "The prompt-rewriting model could not be reached, timed out, or returned nothing usable.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
         },

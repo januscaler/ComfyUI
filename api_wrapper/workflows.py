@@ -768,7 +768,7 @@ def build_minimax_h3_reference_to_video(*, prompt, seed=0, steps=MINIMAX_H3_DEFA
 MINIMAX_H3_PROMPT_FORM_EXTRA = {
     "raw_prompt": {"type": "string",
                    "description": "A ready-made MiniMax H3 prompt, used exactly as given. Supplying "
-                                  "this skips the LLM rewrite entirely -- nothing is sent to MiMo and "
+                                  "this skips the LLM rewrite entirely -- nothing is sent to the LLM and "
                                   "no API key is needed. Use it to reproduce an earlier generation "
                                   "verbatim, or when you have written the H3 structure yourself. "
                                   "If both 'prompt' and 'raw_prompt' are sent, 'raw_prompt' wins."},
@@ -782,14 +782,17 @@ MINIMAX_H3_PROMPT_FORM_EXTRA = {
                                  "'ref_images' #1), so image- and reference-driven generations get "
                                  "visual grounding for free. Ignored when 'raw_prompt' is set."},
     "llm_model": {"type": "string", "enum": list(MINIMAX_H3_LLM_MODELS), "default": "auto",
-                  "description": "Which Xiaomi MiMo model writes the H3 prompt. Leave it on 'auto' "
-                                 "unless you have a reason not to: it picks mimo-v2.6-flash, which "
-                                 "reads the context image when there is one. mimo-v2.6-pro and "
-                                 "mimo-v2.5 read images too, but mimo-v2.5-pro is text-only and the "
-                                 "API rejects any request carrying an image. Pinning mimo-v2.5-pro together with an uploaded "
-                                 "llm_image is refused with a 400; the context image the wrapper adds "
-                                 "on its own (your keyframe or first reference) is instead skipped, "
-                                 "and the response says so. Requires MIMO_API_KEY on the server."},
+                  "description": "Which model writes the H3 prompt. Leave it on 'auto' unless you "
+                                 "have a reason not to: it picks the server's own flash model "
+                                 "(deepseek-v4-flash on a DeepSeek-configured server, mimo-v2.6-flash "
+                                 "on a MiMo one), which reads the context image when there is one. "
+                                 "A model id from the other provider is refused with a 400. "
+                                 "mimo-v2.6-pro and mimo-v2.5 read images too, but mimo-v2.5-pro and "
+                                 "deepseek-v4-pro are text-only. Pinning one of those together with an "
+                                 "uploaded llm_image is refused with a 400; the context image the "
+                                 "wrapper adds on its own (your keyframe or first reference) is "
+                                 "instead skipped, and the response says so. Requires "
+                                 "REWRITER_API_KEY or MIMO_API_KEY on the server."},
 }
 
 MINIMAX_H3_FORM_EXTRA = {

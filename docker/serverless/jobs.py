@@ -16,7 +16,7 @@ A job (only the prompt is needed):
       "workflow": "minimaxh3",          # any wrapper workflow; with "task" omitted,
       "task": "text",                   #   minimaxh3 + text is the default
       "prompt": "A red fox ...",        # sent as raw_prompt (no LLM rewrite), unless
-      "rewrite": true,                  #   this is set: then as prompt (needs MIMO_API_KEY)
+      "rewrite": true,                  #   this is set: then as prompt (needs REWRITER_API_KEY or MIMO_API_KEY)
       "fields": {"width": 864, "height": 480, "duration": 5, "steps": 20, "seed": 7},
       "files": [{"field": "image", "url": "https://..."},
                 {"field": "image", "base64": "...", "filename": "first.png"}],
